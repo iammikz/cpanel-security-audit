@@ -19,7 +19,7 @@ The tool helps system administrators identify suspicious authentication, account
 
 ### All-account review
 
-The account inventory combines identities from local account records, cPanel account records, cron spool names and parsed log activity. Each discovered identity receives a review row, including accounts without observed activity.
+The account inventory combines identities from local account records, cPanel account records, cron spool names and parsed log activity. Each discovered identity receives a Markdown table row in Section 2 of `summary.md`, including accounts without observed activity. A column guide explains the evidence sources, time windows, snapshot fields and review flags. The `END INVENTORY` marker appears below the table.
 
 Review flags highlight patterns such as:
 
@@ -29,7 +29,8 @@ Review flags highlight patterns such as:
 - Ten or more recorded authentication failures, or both failures and successes within the selected window.
 - Suspended accounts with running processes or recorded SSH activity.
 - Cron entries referencing hidden scripts, temporary directories, authorized-key paths or downloads piped to a shell.
-- Hidden script or executable candidates in the home-directory scan.
+
+Hidden script or executable candidates are listed separately in Section 6; they are not account-table flags.
 
 These are investigation leads. Legitimate administrative or application activity can match the same indicators.
 
@@ -144,7 +145,7 @@ The collector is designed for defensive security investigations and should only 
 - Threshold-based flags can produce false positives. Compare findings against your authorized users, expected schedules and access history.
 - This is a point-in-time triage utility. It does not replace a full forensic acquisition, malware scan, vulnerability assessment or independent compromise investigation.
 
-The script has passed Bash syntax validation and simulated multi-account tests. Production compatibility and detection coverage still require validation on the target environment.
+The script has passed Bash syntax validation and simulated multi-account tests. The account-summary regression tests use synthetic evidence and do not run the privileged collector. Run `python3 tests/test_account_summary.py -v`; the rendered GitHub-flavored Markdown check also runs when Pandoc is installed. Production compatibility and detection coverage still require validation on the target environment.
 
 ## Repository contents
 
@@ -152,7 +153,9 @@ The script has passed Bash syntax validation and simulated multi-account tests. 
 .
 ├── README.md
 ├── cpanel-security-audit.sh
-└── cpanel-security-audit-runbook.md
+├── cpanel-security-audit-runbook.md
+└── tests/
+    └── test_account_summary.py
 ```
 
 - [Audit script](cpanel-security-audit.sh) — Automated collection and summary generation.

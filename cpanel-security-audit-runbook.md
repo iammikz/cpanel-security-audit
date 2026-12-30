@@ -202,12 +202,12 @@ The full collector includes retained rotated logs when available. `NEW` in the c
 
 ### Reading the account inventory
 
-Section 2 lists every discovered identity, including inactive users. Check for END INVENTORY. The shorter ranked lists elsewhere can omit low-volume activity. Compare every successful login with your approved access records.
+Section 2 lists every discovered identity in a Markdown table, including inactive users. Read the column guide below it and check for the separate END INVENTORY marker. The shorter ranked lists elsewhere can omit low-volume activity. Compare every successful login with your approved access records.
 
 - Review flags include a fingerprint shared by accounts, SSH from three or more IPs, ten or more failures, failures and successes in the same window, root SSH, extra UID 0 users, missing local records, and processes or SSH history for currently suspended accounts. These thresholds are triage choices. Current suspension can postdate activity.
 - Cron review flags include references to hidden scripts, temporary directories, authorized key files, and downloads piped to a shell. Check the full schedules privately. System cron warnings are grouped separately.
 - The home scan uses actual local home paths, including custom homes. It checks recent metadata to depth five, skips shared system roots and symlinks, and stays on one filesystem. REVIEW highlights hidden scripts or executables. Inspect SKIP, GAP and unfinished BEGIN entries. If a timeout interrupts the sweep, later homes can be absent entirely. Compare online coverage against the local account list.
-- A dash in the suspension column means no cPanel record. Unset means no explicit flag. Missing logs and failed checks can cause zero counts. Check stderr and collection statuses. Review raw logs locally if any expected events are missing.
+- A dash in the suspension column means no cPanel record. Unset means no explicit flag. SSH counts and successful-source-IP counts use the selected sshd journal; cron counts use the selected crond journal. Section 5 retained rotated-log evidence may overlap or span a different period, so do not add the counts together. New cPanel sessions count selected session-log NEW events (including possessed), not confirmed authorized logins. Running processes and suspension are snapshots; hidden home candidates are in Section 6. Missing logs and failed checks can cause zero counts. Check stderr and collection statuses. Review raw logs locally if any expected events are missing.
 - Python analysis and individual collection commands have time limits. Check disk space before running on busy servers. Existing authorized keys are outside scope. No historical account, key or incident date is required.
 
 ## 5. Generate the follow-up security analysis

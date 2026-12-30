@@ -450,6 +450,61 @@ for u in allusers:
 print('"'"'END INVENTORY'"'"',flush=True)
 ' "$E" "$START_EPOCH"
 
+# Render only the structured account rows; keep the raw evidence unchanged.
+render_account_review() {
+  local render_rc=0
+  printf '\n## 2. All discovered accounts\n\nReview flags are investigation leads, not verdicts. Zero means no events observed in available evidence, not proof of safety. Check collection status and coverage.\n\n'
+  awk -F ' [|] ' '
+    $0 == "Account inventory and review signals. Counts reflect available evidence only. Check source errors below." { next }
+    $0 == "user | UID | cPanel suspended | SSH OK | failed | SSH IPs | panel NEW | cron runs | processes | review" && !header && !done {
+      header=1
+      print "| Account | UID | cPanel suspended | SSH successes | SSH failures | SSH source IPs | New cPanel sessions | Cron dispatches | Running processes | Review flags |"
+      print "|------|-----|------------------|--------|--------|---------|-----------|-----------|-----------|--------|"
+      next
+    }
+    $0 == "END INVENTORY" && header && !done { done=1; next }
+    header && !done && NF==10 && ($2=="-" || $2 ~ /^[0-9]+$/) &&
+      $4 ~ /^[0-9]+$/ && $5 ~ /^[0-9]+$/ && $6 ~ /^[0-9]+$/ &&
+      $7 ~ /^[0-9]+$/ && $8 ~ /^[0-9]+$/ && $9 ~ /^[0-9]+$/ {
+      # Account and suspension text came through the collector sanitizer.
+      # Code spans preserve literal underscores and other Markdown syntax.
+      printf "| `%s` | %s | `%s` | %s | %s | %s | %s | %s | %s | %s |\n",$1,$2,$3,$4,$5,$6,$7,$8,$9,$10
+      rows++
+      next
+    }
+    { malformed=1 }
+    END {
+      if (!header) print "_Account inventory header unavailable._"
+      else if (!rows) print "\n_No account rows were observed._"
+      if (done) print "\nInventory marker: `END INVENTORY`"
+      if (malformed) print "\n**One or more unexpected account inventory lines were omitted. Check the private raw evidence.**"
+      if (!header || !done || malformed || !rows) exit 1
+    }
+  ' "$E/account_review.txt" || render_rc=$?
+  if [[ $(rc_for account_review) != 0 ]] || (( render_rc != 0 )); then
+    printf '\n**INCOMPLETE account review. Inspect account_review.err, account_review.txt and checks.tsv.**\n'
+  fi
+  cat <<'ACCOUNT_LEGEND'
+
+### Account column guide
+
+| Column | What it means |
+|---|---|
+| Account | Discovered local/cPanel account, cron owner or identity observed in parsed evidence; an inactive account can still appear. |
+| UID | Local numeric Linux user ID; UID 0 is root-equivalent and - means no local account record was found. |
+| cPanel suspended | Current cPanel suspension flag: 1 = suspended, 0 = not suspended, unset = no explicit flag, unreadable = record unavailable, - = no cPanel record found. This is a snapshot, not the account state at the time of an older event. |
+| SSH successes | Accepted SSH authentication records parsed from the selected-window sshd journal; success is not proof the access was authorized. |
+| SSH failures | Failed password or public-key authentication records for named, non-invalid-user entries in the selected-window sshd journal. Invalid-user attempts are not included in these account counts. |
+| SSH source IPs | Number of distinct source addresses in the account's parsed successful SSH authentications, not failed attempts. |
+| New cPanel sessions | Count of selected-window cPanel session-log NEW events, including events flagged possessed. Session creation is not proof of a distinct, successful or authorized login; duplicates may exist. |
+| Cron dispatches | Matching CROND CMD dispatch records for the account in the selected-window cron journal; not proof a job completed successfully. |
+| Running processes | Process count by local UID at collection time; usernames sharing a UID can show the same count. |
+| Review flags | Heuristic account signals requiring manual investigation; - means no observed flag, not a clean verdict. |
+
+SSH and cron counts here are journal-based; retained rotated-log matches in Section 5 are separate evidence and may overlap or cover a different window. Do not add those counts together. Hidden home-file candidates are reported separately in Section 6.
+ACCOUNT_LEGEND
+}
+
 S="$OUT/summary.md"
 {
   printf '# cPanel security audit evidence summary\n\n'
@@ -468,12 +523,7 @@ S="$OUT/summary.md"
   printf '| Logged publickey acceptances without parsed fingerprint | %s |\n' "$(observed ssh_journal "$(awk '$2=="publickey" && $5=="-" {n++} END {print n+0}' "$E/ssh_accepted_parsed.txt")")"
   printf '| Failed publickey entries | %s |\n' "$(observed ssh_journal "$(count ssh_journal 'Failed publickey')")"
   printf '| Partial publickey authentication entries | %s |\n' "$(observed ssh_journal "$(count ssh_journal 'Partial publickey')")"
-  printf '\n## 2. All discovered accounts\n\nReview flags are leads. A dash means no observed flag or missing field. Zero may reflect missing data. Check collection status and coverage.\n\n```text\n'
-  cat "$E/account_review.txt"
-  printf '```\n'
-  if [[ $(rc_for account_review) != 0 ]] || ! grep -qx 'END INVENTORY' "$E/account_review.txt"; then
-    printf '**INCOMPLETE account review. Inspect account_review.err and checks.tsv.**\n'
-  fi
+  render_account_review
   printf '\n## 3. Accepted SSH grouped by user and method (top 30)\n\n```text\n'
   awk '{print $3,$2}' "$E/ssh_accepted_parsed.txt" | sort | uniq -c | sort -nr | head -30
   printf '```\n\n### Top failed-password source IPs (20)\n\n```text\n'
