@@ -22,8 +22,8 @@ Run as an authorized root administrator on the affected server.
 --until     End (GNU date expression, server timezone; default now).
             YYYY-MM-DD includes the entire local end date, capped at now
             for today. Explicit timestamps include the specified second.
---output-dir  Existing trusted absolute parent directory (default /root).
-              A unique private report subdirectory is created for each run.
+--output-dir  Existing absolute destination parent (default /root).
+              Collect in /root, then move the completed private report.
 --timeout   Maximum seconds per check (10–1800).
 --ssh-hourly-ip-threshold  Distinct accepted SSH IPs for one account within 60 minutes
                           triggering urgent review (default 10; 2–1000).
@@ -88,41 +88,150 @@ command -v timeout >/dev/null || { echo 'GNU timeout required.' >&2; exit 1; }
 PYTHON=$(command -v python3 || printf /usr/libexec/platform-python)
 [[ -x "$PYTHON" ]] || { echo "Python 3 required for account analysis" >&2; exit 1; }
 
-# Do not follow symlinks or traverse a directory controlled by a non-root
-# account when opening report files as root. Sticky root-owned directories
-# (e.g. /tmp) still protect the new root-owned report from other users.
-resolve_output_parent() {
-  "$PYTHON" -I - "$1" <<'PYTHON_OUTPUT_PARENT'
+# Always collect in a trusted directory. A user-owned destination is used
+# only for the final publication, never for opening report files as root.
+report_destination() {
+  "$PYTHON" -I - "$@" <<'PYTHON_REPORT_DESTINATION'
+import ctypes
+import errno
 import os
+import shutil
 import stat
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
-raw = sys.argv[1]
-if not raw.startswith("/") or any(ord(c) < 32 or ord(c) == 127 for c in raw):
-    sys.exit("Invalid output directory: provide an existing absolute path.")
-parts = raw.split("/")
-if ".." in parts or ".ssh" in parts:
-    sys.exit("Invalid output directory: parent traversal and .ssh are not allowed.")
-parent = Path("/" + raw.lstrip("/"))
-# Check each component before moving deeper; lstat never follows its final
-# symlink. The script itself requires effective UID 0 before invoking this.
-for component in list(reversed(parent.parents)) + [parent]:
+FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+def trusted(metadata):
+    return (metadata.st_uid in (0, os.geteuid())
+            and (not metadata.st_mode & 0o022 or metadata.st_mode & stat.S_ISVTX))
+
+def open_directory(raw):
+    if not raw.startswith("/") or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise ValueError("Provide an existing absolute directory.")
+    if ".." in raw.split("/") or ".ssh" in raw.split("/"):
+        raise ValueError("Parent traversal and .ssh are not allowed.")
+    path = Path("/" + raw.lstrip("/"))
+    fd = os.open("/", FLAGS)
+    safe = trusted(os.fstat(fd))
+    trusted_ancestors = [("/", os.fstat(fd).st_dev)] if safe else []
+    current = "/"
     try:
-        metadata = os.lstat(str(component))
-    except OSError as exc:
-        sys.exit("Output directory unavailable: {}".format(exc))
-    if not stat.S_ISDIR(metadata.st_mode):
-        sys.exit("Output path must contain only real directories (no symlinks): {}".format(component))
-    if metadata.st_uid not in (0, os.geteuid()):
-        sys.exit("Output path must be root-controlled: {}".format(component))
-    if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
-        sys.exit("Output path is writable by other users without sticky protection: {}".format(component))
-sys.stdout.buffer.write(os.fsencode(str(parent)) + b"\n")
-PYTHON_OUTPUT_PARENT
+        for part in path.parts[1:]:
+            next_fd = os.open(part, FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            current = os.path.join(current, part)
+            metadata = os.fstat(fd)
+            safe = safe and trusted(metadata)
+            if safe:
+                trusted_ancestors.append((current, metadata.st_dev))
+        return str(path), fd, safe, trusted_ancestors
+    except BaseException:
+        os.close(fd)
+        raise
+
+def publish_noreplace(src_fd, name, dst_fd):
+    # Linux renameat2(RENAME_NOREPLACE) atomically publishes a directory;
+    # never fall back to an overwrite-capable rename or a path-based copy.
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is None:
+        raise OSError(errno.ENOSYS, "renameat2 unavailable")
+    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    rename.restype = ctypes.c_int
+    encoded = os.fsencode(name)
+    if rename(src_fd, encoded, dst_fd, encoded, 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), name)
+
+def verify_manifest(path):
+    subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS"], cwd=path, check=True)
+
+def verify_private_tree(path):
+    # Before publication, check the source/staged copy contains only private
+    # directories and regular files. No report payload is read through the destination.
+    for root, dirs, files in os.walk(path, followlinks=False):
+        for item in [root] + [os.path.join(root, name) for name in dirs + files]:
+            info = os.lstat(item)
+            if (info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))):
+                raise ValueError("Report tree is not private or contains an unsafe entry: {}".format(item))
+
+def relocate(source, destination):
+    parent = os.path.dirname(source)
+    name = os.path.basename(source)
+    src_parent, src_fd, src_safe, _ = open_directory(parent)
+    try:
+        dest, dst_fd, _, ancestors = open_directory(destination)
+        try:
+            if not src_safe:
+                raise ValueError("The source is not in a trusted staging directory.")
+            verify_private_tree(source)
+            verify_manifest(source)
+            if src_parent == dest:
+                return source
+            try:
+                publish_noreplace(src_fd, name, dst_fd)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # On another filesystem, copy only under a trusted ancestor
+                # on that filesystem, verify, then publish the private copy
+                # atomically. Never write individual files in a user-owned parent.
+                dev = os.fstat(dst_fd).st_dev
+                candidates = [p for p, d in ancestors if d == dev]
+                if not candidates:
+                    raise ValueError("No trusted staging directory on the destination filesystem.")
+                with tempfile.TemporaryDirectory(prefix=".cpanel-audit-transfer-", dir=candidates[-1]) as transfer:
+                    metadata = os.lstat(transfer)
+                    if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+                        raise ValueError("Cannot enforce private transfer-directory permissions.")
+                    copy = os.path.join(transfer, name)
+                    shutil.copytree(source, copy, symlinks=True)
+                    verify_private_tree(copy)
+                    verify_manifest(copy)
+                    transfer_fd = os.open(transfer, FLAGS)
+                    try:
+                        publish_noreplace(transfer_fd, name, dst_fd)
+                    finally:
+                        os.close(transfer_fd)
+                # The completed copy is now published. Remove only our
+                # original, private staging report, not anything at the destination.
+                try:
+                    shutil.rmtree(source)
+                except OSError as exc:
+                    print("Report moved; original staging cleanup failed: {}".format(exc), file=sys.stderr)
+            return os.path.join(dest, name)
+        finally:
+            os.close(dst_fd)
+    finally:
+        os.close(src_fd)
+
+try:
+    action = sys.argv[1]
+    if action == "resolve":
+        path, fd, _, _ = open_directory(sys.argv[2])
+        os.close(fd)
+    elif action == "stage":
+        path, fd, safe, _ = open_directory(sys.argv[2])
+        os.close(fd)
+        if not safe:
+            raise ValueError("The staging path must be root-controlled.")
+    elif action == "publish":
+        path = relocate(sys.argv[2], sys.argv[3])
+    else:
+        raise ValueError("Unknown report destination action.")
+    sys.stdout.buffer.write(os.fsencode(path) + b"\n")
+except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    sys.exit("Report destination error: {}".format(exc))
+PYTHON_REPORT_DESTINATION
 }
-OUTPUT_DIR=$(resolve_output_parent "$OUTPUT_DIR") || exit 2
-OUT=$(mktemp -d -- "${OUTPUT_DIR%/}/cpanel-security-audit-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || exit 1
+OUTPUT_DIR=$(report_destination resolve "$OUTPUT_DIR") || exit 2
+STAGING_PARENT=$(report_destination stage "/root") || exit 1
+OUT=$(mktemp -d -- "${STAGING_PARENT%/}/cpanel-security-audit-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || exit 1
 # Refuse to write sensitive data on filesystems that do not honor private modes.
 [[ $(stat -c '%u:%a' -- "$OUT") == "$EUID:700" ]] ||
   { echo 'Cannot enforce private permissions on the report directory; stopping.' >&2; exit 1; }
@@ -988,11 +1097,23 @@ S="$OUT/summary.md"
 
 # Hash collected outputs so future comparisons can detect accidental changes.
 # This is not a trusted acquisition/chain-of-custody attestation.
-(
+if ! (
   cd "$OUT" || exit 1
-  find evidence -maxdepth 1 -type f -print0 | sort -z | xargs -0 -r sha256sum
-  sha256sum summary.md checks.tsv
-) > "$OUT/SHA256SUMS"
+  find evidence -maxdepth 1 -type f -print0 | sort -z | xargs -0 -r sha256sum &&
+    sha256sum summary.md checks.tsv
+) > "$OUT/SHA256SUMS" || ! (cd "$OUT" && sha256sum -c --quiet SHA256SUMS); then
+  printf 'Report checksum verification failed; staging report retained: %s\n' "$OUT" >&2
+  exit 1
+fi
 
+if [[ "$OUTPUT_DIR" != "$STAGING_PARENT" ]]; then
+  if ! FINAL_OUT=$(report_destination publish "$OUT" "$OUTPUT_DIR"); then
+    printf 'Could not move completed report. Original retained at: %s\n' "$OUT" >&2
+    exit 1
+  fi
+  OUT="$FINAL_OUT"
+  S="$OUT/summary.md"
+  E="$OUT/evidence"
+fi
 printf '\nCollection completed. Review the checks status.\nSummary: %s\nPrivate evidence: %s\n' "$S" "$E"
 printf 'Share only a reviewed/redacted summary; keep raw evidence under IT control.\n'

@@ -47,14 +47,13 @@ If a check times out, record that gap and, if IT approves the additional workloa
 bash cpanel-security-audit.sh --since "7 days ago" --timeout 300
 ```
 
-The script prints the actual report path on completion. Each run creates a separate private directory under `/root` by default. To use another location, choose an existing root-controlled absolute directory, or have the authorized administrator create one:
+The script prints the actual report path on completion. Each run collects into a private directory under `/root`. To move the completed report to an existing directory, including a user-owned home:
 
 ```bash
-mkdir -m 700 -- /var/log/cpanel-audits
-bash cpanel-security-audit.sh --since "7 days ago" --output-dir "/var/log/cpanel-audits"
+bash cpanel-security-audit.sh --since "7 days ago" --output-dir "/home/user1"
 ```
 
-The collector creates a unique private report subdirectory inside that parent, not directly in the parent. It rejects symlinks, .ssh paths, traversal and unsafe directory ownership/permissions; it does not create or modify the parent itself. Do not make the report directory web-accessible.
+The collector verifies checksums before relocating the whole private directory without overwriting other reports. On another filesystem, it copies privately under a trusted ancestor and verifies the copy before publication. If safe relocation cannot be completed, it reports an error and retains the original under `/root`. The destination must exist, be absolute, and contain no symlinks, traversal or .ssh components. The report remains root-owned; the parent owner can rename or remove the directory entry but does not gain permission to read the contents. Do not make reports web-accessible; preserve critical evidence in trusted storage.
 
 | File / directory | Purpose |
 |---|---|

@@ -84,14 +84,13 @@ To allow more time for individual checks on a busy server:
 bash cpanel-security-audit.sh --since "7 days ago" --timeout 300
 ```
 
-To save reports somewhere other than `/root`, first create a trusted, root-owned directory (or select an existing one):
+To save a completed report in an existing directory other than `/root`, including a user-owned home:
 
 ```bash
-mkdir -m 700 -- /var/log/cpanel-audits
-bash cpanel-security-audit.sh --since "14 days ago" --output-dir "/var/log/cpanel-audits"
+bash cpanel-security-audit.sh --since "14 days ago" --output-dir "/home/user1"
 ```
 
-This creates a new private timestamped subdirectory within the selected parent; it does not overwrite existing reports or change the parent directory permissions. Use a non-public location.
+The collector stages the report in `/root`, generates and verifies its checksums, then moves the entire private timestamped directory to the selected parent. It does not overwrite existing reports or grant the destination owner access to evidence. Choose a non-public location; the parent owner can rename or remove the report directory entry.
 
 ### Command-line options
 
@@ -99,7 +98,7 @@ This creates a new private timestamped subdirectory within the selected parent; 
 | --- | --- | --- |
 | `--since <date>` | Start of the requested analysis window, using a GNU date expression interpreted in the server's local timezone | `7 days ago` |
 | `--until <date>` | End of the analysis window. A date-only YYYY-MM-DD includes the entire end date (today is capped at collection time); a timestamp includes the specified second. | `now` |
-| `--output-dir <path>` | Existing absolute, root-controlled report parent directory; no symlinks or unsafe path components. | `/root` |
+| `--output-dir <path>` | Existing absolute destination parent (may be user-owned); no symlinks, traversal or .ssh paths. | `/root` |
 | `--timeout <seconds>` | Timeout for each wrapped collection check (10–1800 seconds) | `120` |
 | `-h`, `--help` | Show usage information and exit | — |
 
@@ -107,7 +106,7 @@ A date such as `"2026-01-15 00:00:00"` can also be supplied. Without `--until`, 
 
 ## Audit output
 
-Each run creates a separate private directory (mode 0700) under `/root` by default, or under the parent supplied with `--output-dir`. The parent must already exist, use an absolute path, and be root-controlled. Symlinks, parent traversal, .ssh paths, and non-root-controlled or non-sticky group/world-writable components are rejected. No existing parent permissions are changed. The report directory name contains a UTC timestamp and a random suffix; files are created with a restrictive umask.
+Each run collects into a separate private directory (mode 0700) under `/root`. With `--output-dir`, the completed and checksum-verified directory is published to the existing destination using an atomic, non-overwriting rename. Destination paths are opened without following symlinks; traversal and .ssh paths are rejected. If the destination is on a separate filesystem, a private temporary copy is made under a trusted ancestor on that filesystem, verified, and then atomically published. If safe relocation is unavailable, the script exits with an error and leaves the original report under `/root`. No existing parent permissions or ownership are changed. The report remains root-owned; a non-root parent owner can rename or remove its directory entry, so use trusted storage for evidence retention. The directory name contains a UTC timestamp and a random suffix.
 
 ```text
 /root/cpanel-security-audit-<UTC-timestamp>.<random>/
