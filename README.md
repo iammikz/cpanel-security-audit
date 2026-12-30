@@ -66,6 +66,18 @@ To investigate a longer period:
 bash cpanel-security-audit.sh --since "14 days ago"
 ```
 
+To audit December 15 through December 22, including the entire end date (server local time):
+
+```bash
+bash cpanel-security-audit.sh --since "2026-12-15" --until "2026-12-22"
+```
+
+For an exact incident window, include times:
+
+```bash
+bash cpanel-security-audit.sh --since "2026-12-21 11:30:00" --until "2026-12-23 12:05:00"
+```
+
 To allow more time for individual checks on a busy server:
 
 ```bash
@@ -77,10 +89,11 @@ bash cpanel-security-audit.sh --since "7 days ago" --timeout 300
 | Option | Description | Default |
 | --- | --- | --- |
 | `--since <date>` | Start of the requested analysis window, using a GNU date expression interpreted in the server's local timezone | `7 days ago` |
+| `--until <date>` | End of the analysis window. A date-only YYYY-MM-DD includes the entire end date (today is capped at collection time); a timestamp includes the specified second. | `now` |
 | `--timeout <seconds>` | Timeout for each wrapped collection check (10–1800 seconds) | `120` |
 | `-h`, `--help` | Show usage information and exit | — |
 
-A date such as `"2026-01-15 00:00:00"` can also be supplied. The end of the window is captured when the audit starts. Current configuration and process checks are point-in-time snapshots. Some rotated-log collections cover all retained matching records and are labeled separately from date-filtered metrics.
+A date such as `"2026-01-15 00:00:00"` can also be supplied. Without `--until`, the end is captured when the audit starts. Invalid, reversed or future windows are rejected before collection. Both boundaries use the server timezone unless a timestamp supplies an explicit offset; the report shows the resolved local times and offsets. The window applies to journal, auditd, parsed cPanel events and selected surviving file metadata, not current configuration, cron definitions, processes or account state. Some rotated-log collections and recent login history cover other retained records and are labeled separately. The final score combines selected-window activity with current-state indicators and does not reconstruct historical server state.
 
 ## Audit output
 
@@ -190,7 +203,8 @@ The script has passed Bash syntax validation and simulated multi-account tests. 
 ├── cpanel-security-audit-runbook.md
 └── tests/
     ├── test_account_summary.py
-    └── test_final_assessment.py
+    ├── test_final_assessment.py
+    └── test_date_range.py
 ```
 
 - [Audit script](cpanel-security-audit.sh) — Automated collection and summary generation.

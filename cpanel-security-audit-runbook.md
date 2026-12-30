@@ -27,6 +27,14 @@ Choose a date in server local time. The following example looks back 14 days.
 bash cpanel-security-audit.sh --since "14 days ago"
 ```
 
+For a historical date range, specify both boundaries:
+
+```bash
+bash cpanel-security-audit.sh --since "2026-12-15" --until "2026-12-22"
+```
+
+An end date in YYYY-MM-DD format includes the full local calendar day (today is capped at collection time). Use a timestamp such as `--until "2026-12-22 12:05:00"` for a precise endpoint. Invalid, future and reversed ranges are rejected before collection. Journal, auditd, parsed cPanel history and selected surviving file metadata honor the window; current accounts, cron definitions, controls and processes do not reconstruct historical state. Retained raw logs and recent login history can cover other dates. The final risk score includes both selected-window observations and current-state indicators.
+
 For subsequent routine checks:
 
 ```bash
