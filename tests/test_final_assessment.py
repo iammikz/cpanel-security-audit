@@ -13,7 +13,8 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "cpanel-security-audit.sh"
 SOURCE = SCRIPT.read_text()
-PROGRAM = SOURCE.split("<<'PYTHON_ASSESSMENT'\n", 1)[1].split("\nPYTHON_ASSESSMENT\n", 1)[0]
+ASSESSMENT = "capture final_assessment " + SOURCE.split("capture final_assessment ", 1)[1].split(
+    "\nrender_final_assessment()", 1)[0]
 PARSER = re.search(r"^accepted_rows\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
 RENDER = re.search(r"^render_final_assessment\(\) \{\n.*?^\}", SOURCE, re.M | re.S).group()
 RC_HELPER = re.search(r"^rc_for\(\) \{.+\}$", SOURCE, re.M).group()
@@ -40,7 +41,8 @@ def evidence_row(user="alice", uid="1001", flags="-"):
 
 class FinalAssessmentTests(unittest.TestCase):
     def run_assessment(self, events, account_rows=None, status_overrides=None,
-                       hourly=10, daily=30, home=None, finish=True, journal_missing=False, stderr_check=None):
+                       hourly=10, daily=30, home=None, finish=True, journal_missing=False,
+                       stderr_check=None, ascii_locale=False):
         with tempfile.TemporaryDirectory() as temp:
             p = Path(temp)
             journal = p / "ssh_journal.txt"
@@ -70,11 +72,19 @@ class FinalAssessmentTests(unittest.TestCase):
             status = p / "checks.tsv"
             status.write_text("check\texit_code\tnote\n" +
                               "".join("{}\t{}\tfixture\n".format(k, v) for k, v in statuses.items()))
+            capture = 'capture() { shift; "$@"; }'
+            env = {**os.environ, "PYTHON": sys.executable, "E": str(p), "STATUS": str(status),
+                   "START_EPOCH": str(int(START.timestamp())), "END_EPOCH": str(int(END.timestamp())),
+                   "SSH_HOURLY_IP_THRESHOLD": str(hourly), "SSH_DAILY_THRESHOLD": str(daily)}
+            if ascii_locale:
+                # Match Python 3.6 startup under the collector's LC_ALL=C.
+                env["LC_ALL"] = "C"
+                capture = 'capture() { local python=$2; shift 2; "$python" -X utf8=0 "$@"; }'
             result = subprocess.run(
-                [sys.executable, "-I", "-c", PROGRAM, str(p), str(status),
-                 str(int(START.timestamp())), str(int(END.timestamp())), str(hourly), str(daily)],
-                text=True, capture_output=True, check=True,
+                ["bash", "-c", capture + "\n" + ASSESSMENT],
+                encoding="utf-8", capture_output=True, env=env,
             )
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(journal.read_text(), before)
             self.assertEqual((p / "account_review.txt").read_text(), inventory)
             self.assertIn("<!-- ASSESSMENT COMPLETE -->", result.stdout)
@@ -150,6 +160,18 @@ class FinalAssessmentTests(unittest.TestCase):
         self.assertIn("60 / 100", output)
         self.assertIn("Urgent review", output)
         self.assertIn("**Evidence coverage:** Partial", output)
+
+    def test_ascii_locale_renders_incident_and_quiet_window_assessments(self):
+        events = [entry(i, "192.0.2." + str(i + 1)) for i in range(10)]
+        incident = self.run_assessment(events, ascii_locale=True)
+        self.assertIn("**Review-priority risk score:** 60 / 100", incident)
+        self.assertIn("**Assessment:** Urgent review", incident)
+
+        quiet = self.run_assessment([], ascii_locale=True, journal_missing=True)
+        self.assertIn("**Review-priority risk score:** 0 / 100", quiet)
+        self.assertIn("**Assessment:** Inconclusive", quiet)
+        self.assertIn("**Evidence coverage:** Partial", quiet)
+        self.assertIn("No usable selected SSH journal records", quiet)
 
     def test_insufficient_data_not_given_false_zero_score(self):
         output = self.run_assessment([], account_rows=[], finish=False, journal_missing=True,

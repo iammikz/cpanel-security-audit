@@ -484,13 +484,18 @@ print('"'"'END INVENTORY'"'"',flush=True)
 ' "$E" "$START_EPOCH"
 
 # Score only observed evidence, without reading credentials or running new host checks.
-capture final_assessment "$PYTHON" -I -c "$(cat <<'PYTHON_ASSESSMENT'
+# Read UTF-8 source from stdin so Python can load it under an ASCII locale.
+capture final_assessment "$PYTHON" -I - "$E" "$STATUS" "$START_EPOCH" "$END_EPOCH" \
+  "$SSH_HOURLY_IP_THRESHOLD" "$SSH_DAILY_THRESHOLD" <<'PYTHON_ASSESSMENT'
 import collections
 import datetime
 import ipaddress
 import re
 import sys
 from pathlib import Path
+
+# Python 3.6 can default to ASCII for stdout under the collector's LC_ALL=C.
+sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", closefd=False)
 
 base, status_file = map(Path, sys.argv[1:3])
 start, end, hourly_limit, daily_limit = map(int, sys.argv[3:7])
@@ -809,7 +814,6 @@ else:
     print("- A zero or unavailable score is not a clearance decision; complete manual checks and resolve coverage gaps.")
 print("<!-- ASSESSMENT COMPLETE -->")
 PYTHON_ASSESSMENT
-)" "$E" "$STATUS" "$START_EPOCH" "$END_EPOCH" "$SSH_HOURLY_IP_THRESHOLD" "$SSH_DAILY_THRESHOLD"
 
 render_final_assessment() {
   printf '\n'
