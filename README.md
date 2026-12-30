@@ -124,6 +124,40 @@ Checksum verification confirms file consistency relative to the saved manifest. 
 
 A zero count may indicate unavailable or incomplete logs. A completed check does not certify a server as secure. See the [security audit runbook](cpanel-security-audit-runbook.md) for additional commands and interpretation guidance.
 
+### Final assessment and risk score
+
+Section 9 is a **review-priority score**, not a probability of compromise or a certificate of security. It lists triggered indicators, observed evidence, points, evidence gaps and recommended actions. The default thresholds are initial heuristics; tune the daily limit based on each server's approved human and automation activity.
+
+- **Urgent review:** score at least 60, or an urgent rule (rapid accepted-IP diversity or an additional UID 0 identity).
+- **Review required:** any other scored indicator was observed.
+- **Inconclusive:** no scored indicators and evidence coverage is partial or insufficient.
+- **No scored indicators observed:** only within checked scope; never a clean bill of health.
+
+The score is capped at 100. Rules contribute points once per report; related rules share category caps so overlapping observations do not multiply the score.
+
+| Rule | Points |
+|---|---:|
+| At least 10 distinct accepted source IPs for one account in any rolling 60 minutes (configurable) | 60 |
+| Same account and logged public-key fingerprint from at least 2 distinct accepted IPs in 60 minutes | 20 (zero extra if rapid-IP rule already triggered) |
+| More than 30 accepted SSH records for one account in any rolling 24 hours (configurable) | 15 |
+| One logged fingerprint across multiple accounts | 10 |
+| Additional local UID 0 identity | 25 (urgent review override) |
+| Successful root SSH | 20 (zero extra if additional UID 0 rule triggered) |
+| SSH history or running processes associated with currently suspended accounts | 15 |
+| Failed and successful SSH records for an account | 10 |
+| At least 10 failed SSH records for an account | 5 (zero extra if failure-and-success rule triggered) |
+| Cron persistence candidate | 15 |
+| Hidden home script or executable candidate | 15 |
+| Observed identity without a local account record | 5 |
+
+The rolling windows use parseable selected-window journal timestamps with offsets, not a midnight reset. SSH source-IP counts use accepted authentications; daily volume counts accepted records, not necessarily distinct sessions. Shared keys, VPNs and automation can explain anomalies. A missing fingerprint does not establish reuse; incomplete source data, parse failures or a 250,000-row correlation cap are reported as coverage gaps. Rotated logs are not combined with journal counts. The script does not establish malicious access or take remediation action.
+
+Example with a higher volume threshold for a known busy server:
+
+```bash
+bash cpanel-security-audit.sh --since "7 days ago" --ssh-hourly-ip-threshold 10 --ssh-daily-threshold 60
+```
+
 ## Safety and privacy
 
 The collector is designed for defensive security investigations and should only be run on systems you are authorized to administer.
@@ -145,7 +179,7 @@ The collector is designed for defensive security investigations and should only 
 - Threshold-based flags can produce false positives. Compare findings against your authorized users, expected schedules and access history.
 - This is a point-in-time triage utility. It does not replace a full forensic acquisition, malware scan, vulnerability assessment or independent compromise investigation.
 
-The script has passed Bash syntax validation and simulated multi-account tests. The account-summary regression tests use synthetic evidence and do not run the privileged collector. Run `python3 tests/test_account_summary.py -v`; the rendered GitHub-flavored Markdown check also runs when Pandoc is installed. Production compatibility and detection coverage still require validation on the target environment.
+The script has passed Bash syntax validation and simulated multi-account tests. The account-summary regression tests use synthetic evidence and do not run the privileged collector. Run `python3 -B -m unittest discover -s tests -v`; the rendered GitHub-flavored Markdown check also runs when Pandoc is installed. Production compatibility and detection coverage still require validation on the target environment.
 
 ## Repository contents
 
@@ -155,7 +189,8 @@ The script has passed Bash syntax validation and simulated multi-account tests. 
 ├── cpanel-security-audit.sh
 ├── cpanel-security-audit-runbook.md
 └── tests/
-    └── test_account_summary.py
+    ├── test_account_summary.py
+    └── test_final_assessment.py
 ```
 
 - [Audit script](cpanel-security-audit.sh) — Automated collection and summary generation.

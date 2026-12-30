@@ -210,6 +210,12 @@ Section 2 lists every discovered identity in a Markdown table, including inactiv
 - A dash in the suspension column means no cPanel record. Unset means no explicit flag. SSH counts and successful-source-IP counts use the selected sshd journal; cron counts use the selected crond journal. Section 5 retained rotated-log evidence may overlap or span a different period, so do not add the counts together. New cPanel sessions count selected session-log NEW events (including possessed), not confirmed authorized logins. Running processes and suspension are snapshots; hidden home candidates are in Section 6. Missing logs and failed checks can cause zero counts. Check stderr and collection statuses. Review raw logs locally if any expected events are missing.
 - Python analysis and individual collection commands have time limits. Check disk space before running on busy servers. Existing authorized keys are outside scope. No historical account, key or incident date is required.
 
+### Reading the final assessment
+
+The final section uses a transparent 0–100 review-priority score and a separate evidence coverage label. It is a triage aid, not a confirmed compromise verdict. The default urgent SSH rule is one account with at least ten distinct accepted source IPs inside any rolling hour; same-account fingerprint reuse across at least two IPs in that window is also flagged. The default volume rule is more than 30 accepted SSH records in a rolling 24 hours; adjust the limit with `--ssh-daily-threshold` after establishing approved human and automation baselines. Review UTC window timestamps against the selected server-local report range.
+
+Verify successful events against authorized users, deployment credentials, VPN/proxy routing and expected automation. An accepted authentication proves SSH accepted credentials, not that an attacker used them. If an unauthorized acceptance is confirmed, escalate through incident response and preserve evidence before containment. A score of zero and completed commands do not establish that the server is clean; inspect coverage gaps and Sections 1–8, including rotated logs separately.
+
 ## 5. Generate the follow-up security analysis
 
 1. Review `summary.md` locally and validate its indicators with the IT manager.

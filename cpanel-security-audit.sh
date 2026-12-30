@@ -8,13 +8,20 @@ umask 077
 
 SINCE='7 days ago'
 LIMIT=120
+SSH_HOURLY_IP_THRESHOLD=10
+SSH_DAILY_THRESHOLD=30
 
 usage() {
   cat <<'HELP'
 Usage: bash cpanel-security-audit.sh [--since "7 days ago"] [--timeout 120]
+       [--ssh-hourly-ip-threshold 10] [--ssh-daily-threshold 30]
 Run as an authorized root administrator on the affected server.
 --since     GNU date expression, interpreted in the server timezone.
 --timeout   Maximum seconds per check (10–1800).
+--ssh-hourly-ip-threshold  Distinct accepted SSH IPs for one account within 60 minutes
+                          triggering urgent review (default 10; 2–1000).
+--ssh-daily-threshold      Accepted SSH records per account in 24 hours above which
+                          volume is flagged (default 30; 1–100000).
 Output: /root/cpanel-security-audit-<UTC timestamp>.<random>/
   summary.md     Review and redact before sharing for follow-up analysis.
   evidence/      Private command outputs; do NOT upload unreviewed.
@@ -30,12 +37,20 @@ while (($#)); do
     -h|--help) usage; exit 0 ;;
     --since) (($# >= 2)) || { usage >&2; exit 2; }; SINCE=$2; shift 2 ;;
     --timeout) (($# >= 2)) || { usage >&2; exit 2; }; LIMIT=$2; shift 2 ;;
+    --ssh-hourly-ip-threshold) (($# >= 2)) || { usage >&2; exit 2; }; SSH_HOURLY_IP_THRESHOLD=$2; shift 2 ;;
+    --ssh-daily-threshold) (($# >= 2)) || { usage >&2; exit 2; }; SSH_DAILY_THRESHOLD=$2; shift 2 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 [[ $LIMIT =~ ^[0-9]+$ ]] && (( 10#$LIMIT >= 10 && 10#$LIMIT <= 1800 )) ||
   { echo 'Invalid timeout (expected 10–1800 seconds).' >&2; exit 2; }
 LIMIT=$((10#$LIMIT))
+[[ $SSH_HOURLY_IP_THRESHOLD =~ ^[0-9]{1,4}$ ]] && (( 10#$SSH_HOURLY_IP_THRESHOLD >= 2 && 10#$SSH_HOURLY_IP_THRESHOLD <= 1000 )) ||
+  { echo 'Invalid SSH hourly IP threshold (expected 2–1000).' >&2; exit 2; }
+[[ $SSH_DAILY_THRESHOLD =~ ^[0-9]{1,6}$ ]] && (( 10#$SSH_DAILY_THRESHOLD >= 1 && 10#$SSH_DAILY_THRESHOLD <= 100000 )) ||
+  { echo 'Invalid SSH daily threshold (expected 1–100000).' >&2; exit 2; }
+SSH_HOURLY_IP_THRESHOLD=$((10#$SSH_HOURLY_IP_THRESHOLD))
+SSH_DAILY_THRESHOLD=$((10#$SSH_DAILY_THRESHOLD))
 [[ $EUID -eq 0 ]] || { echo 'Use an authorized root terminal.' >&2; exit 1; }
 command -v timeout >/dev/null || { echo 'GNU timeout required.' >&2; exit 1; }
 PYTHON=$(command -v python3 || printf /usr/libexec/platform-python)
@@ -450,6 +465,343 @@ for u in allusers:
 print('"'"'END INVENTORY'"'"',flush=True)
 ' "$E" "$START_EPOCH"
 
+# Score only observed evidence, without reading credentials or running new host checks.
+capture final_assessment "$PYTHON" -I -c "$(cat <<'PYTHON_ASSESSMENT'
+import collections
+import datetime
+import ipaddress
+import re
+import sys
+from pathlib import Path
+
+base, status_file = map(Path, sys.argv[1:3])
+start, end, hourly_limit, daily_limit = map(int, sys.argv[3:7])
+MAX_EVENTS = 250000
+gaps = []
+checks = {}
+with status_file.open(encoding="utf-8", errors="replace") as f:
+    for line in f:
+        fields = line.rstrip("\n").split("\t")
+        if len(fields) >= 2:
+            checks[fields[0]] = fields[1]
+
+# The score is a triage heuristic, not an estimated probability of compromise.
+# A category contributes at most once regardless of the number of accounts.
+required = ("ssh_journal", "account_review", "local_accounts", "uid_zero",
+            "process_uids", "cron_journal", "user_crontabs", "system_crontabs",
+            "recent_home_indicators", "cpanel_account_inventory", "cpanel_window",
+            "cpanel_session_log")
+for name in required:
+    if checks.get(name) != "0":
+        gaps.append("{} status {}".format(name, checks.get(name, "missing")))
+    if not (base / (name + ".txt")).is_file():
+        gaps.append("{} evidence file missing".format(name))
+    try:
+        if (base / (name + ".err")).stat().st_size:
+            gaps.append("{} reported stderr; review private evidence".format(name))
+    except OSError:
+        pass
+
+def lines(name):
+    try:
+        with (base / (name + ".txt")).open(encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line.rstrip("\r\n")
+    except OSError:
+        gaps.append("{} evidence unavailable".format(name))
+
+def timestamp(value):
+    # short-iso includes an offset; normalize colon offsets/Z for Python 3.6.
+    value = re.sub(r"([+-]\d\d):(\d\d)$", r"\1\2", value)
+    if value.endswith("Z"):
+        value = value[:-1] + "+0000"
+    for fmt in ("%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S.%f%z"):
+        try:
+            return datetime.datetime.strptime(value, fmt).timestamp()
+        except ValueError:
+            pass
+    return None
+
+def safe(value):
+    return re.sub(r"[^A-Za-z0-9_.@:+/-]", "?", value)[:80]
+
+def utc(value):
+    return datetime.datetime.fromtimestamp(value, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+def names(values):
+    values = sorted(set(values))
+    out = ", ".join("`{}`".format(safe(v)) for v in values[:10])
+    if len(values) > 10:
+        out += " and {} more".format(len(values) - 10)
+    return out or "-"
+
+def peak(rows, seconds, distinct):
+    queue = collections.deque()
+    members = collections.Counter()
+    best = (0, 0, 0)
+    for t, item in sorted(rows):
+        queue.append((t, item))
+        members[item] += 1
+        while queue and t - queue[0][0] > seconds:
+            old_t, old = queue.popleft()
+            members[old] -= 1
+            if not members[old]:
+                del members[old]
+        size = len(members) if distinct else len(queue)
+        if size > best[0]:
+            best = (size, queue[0][0], t)
+    return best
+
+def details(peaks, unit):
+    ordered = sorted(peaks.items(), key=lambda x: (-x[1][0], x[0]))
+    parts = ["`{}`: {} {} ({} to {})".format(safe(u), n, unit, utc(a), utc(b))
+             for u, (n, a, b) in ordered[:10]]
+    if len(ordered) > 10:
+        parts.append("{} more accounts; inspect Section 3/private journal".format(len(ordered) - 10))
+    return "; ".join(parts)
+
+raw_accepts = 0
+ssh_nonempty = False
+for row in lines("ssh_journal"):
+    if row.strip() and "No entries" not in row and not row.startswith("-- "):
+        ssh_nonempty = True
+    if "Accepted " in row:
+        raw_accepts += 1
+if not ssh_nonempty:
+    gaps.append("No usable selected SSH journal records; log retention is unverified")
+
+by_account = collections.defaultdict(list)
+by_key = collections.defaultdict(list)
+key_accounts = collections.defaultdict(set)
+parsed_count = invalid = missing_fp = out_of_window = 0
+limited = False
+for row in lines("ssh_accepted_parsed"):
+    parsed_count += 1
+    if parsed_count > MAX_EVENTS:
+        limited = True
+        continue
+    f = row.split()
+    if len(f) != 6:
+        invalid += 1
+        continue
+    stamp, method, user, source_ip, fp, key_type = f
+    t = timestamp(stamp)
+    try:
+        address = ipaddress.ip_address(source_ip)
+        # Treat IPv4-mapped IPv6 aliases as the same source address.
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+            address = address.ipv4_mapped
+        ip = str(address)
+    except ValueError:
+        ip = None
+    if t is None or ip is None:
+        invalid += 1
+        continue
+    if not start <= t <= end:
+        out_of_window += 1
+        continue
+    by_account[user].append((t, ip))
+    if method == "publickey":
+        if fp == "-" or not re.match(r"^(?:SHA256|MD5):[A-Za-z0-9+/=:]+$", fp):
+            missing_fp += 1
+            continue
+        by_key[(user, fp)].append((t, ip))
+        key_accounts[fp].add(user)
+
+if raw_accepts != parsed_count:
+    gaps.append("SSH Accepted records and parsed rows differ ({} vs {})".format(raw_accepts, parsed_count))
+if invalid:
+    gaps.append("{} parsed SSH rows have invalid fields, timestamp or IP".format(invalid))
+if out_of_window:
+    gaps.append("{} parsed SSH rows outside the requested window were excluded".format(out_of_window))
+if missing_fp:
+    gaps.append("{} accepted public-key rows lack a usable key fingerprint".format(missing_fp))
+if limited:
+    gaps.append("SSH analysis capped at {} parsed rows; later records not scored".format(MAX_EVENTS))
+
+hourly = {}
+daily = {}
+for user, events in by_account.items():
+    p = peak(events, 3600, True)
+    if p[0] >= hourly_limit:
+        hourly[user] = p
+    p = peak(events, 86400, False)
+    if p[0] > daily_limit:
+        daily[user] = p
+
+same_key = {}
+for (user, fp), events in by_key.items():
+    p = peak(events, 3600, True)
+    if p[0] >= 2 and p[0] > same_key.get(user, (0, 0, 0))[0]:
+        same_key[user] = p
+shared = set()
+for group in key_accounts.values():
+    if len(group) > 1:
+        shared.update(group)
+
+account_flags = collections.defaultdict(set)
+header = "user | UID | cPanel suspended | SSH OK | failed | SSH IPs | panel NEW | cron runs | processes | review"
+seen_header = stopped = False
+account_rows = 0
+malformed = 0
+for row in lines("account_review"):
+    if row == "Account inventory and review signals. Counts reflect available evidence only. Check source errors below.":
+        continue
+    if row == header and not seen_header:
+        seen_header = True
+        continue
+    if row == "END INVENTORY" and seen_header and not stopped:
+        stopped = True
+        continue
+    parts = row.split(" | ")
+    if (not seen_header or stopped or len(parts) != 10 or
+            not re.match(r"^(?:[0-9]+|-)$", parts[1]) or
+            any(not x.isdigit() for x in parts[3:9])):
+        malformed += 1
+        continue
+    account_rows += 1
+    for flag in parts[-1].split(", "):
+        if flag != "-":
+            account_flags[flag].add(parts[0])
+if not seen_header or not stopped or not account_rows or malformed:
+    gaps.append("Account inventory missing, unfinished or malformed")
+
+hidden = set()
+begun = collections.Counter()
+home_gaps = 0
+home_rows = 0
+for row in lines("recent_home_indicators"):
+    f = row.split(None, 2)
+    if len(f) < 2:
+        continue
+    user, event = f[:2]
+    home_rows += 1
+    if event == "BEGIN":
+        begun[user] += 1
+    elif event == "END":
+        if begun[user] > 0:
+            begun[user] -= 1
+        else:
+            home_gaps += 1
+    elif event in ("SKIP", "GAP"):
+        home_gaps += 1
+    elif event == "REVIEW":
+        hidden.add(user)
+if not home_rows:
+    gaps.append("No home coverage records were observed")
+if home_gaps or any(begun.values()):
+    gaps.append("Home scan has {} skipped/gap/unmatched entries and {} unfinished BEGIN records".format(
+        home_gaps, sum(begun.values())))
+
+findings = []
+def finding(priority, label, contribution, evidence, action):
+    findings.append((priority, label, contribution, evidence, action))
+
+# Diversity signals overlap: score the stronger once, still show both for review.
+if hourly:
+    finding("Urgent", "Rapid SSH source-IP diversity", 60,
+            details(hourly, "distinct accepted IPs in 60 min"),
+            "Immediately validate access with the owner and IT; preserve sshd evidence and investigate unapproved source addresses.")
+if same_key:
+    finding("High", "Same SSH key across source IPs", 0 if hourly else 20,
+            details(same_key, "distinct IPs on one logged key in 60 min"),
+            "Compare the fingerprint and addresses with approved keys, VPNs and automation (Section 3).")
+if daily:
+    finding("High", "High accepted SSH volume", 15,
+            details(daily, "accepted records in 24 h"),
+            "Compare with account role and normal human/automation activity; validate unknown sessions.")
+if shared:
+    finding("High", "Fingerprint shared across accounts", 10, names(shared),
+            "Check approved deployment/shared-key policy and investigate unfamiliar fingerprints (Section 3).")
+
+root_ssh = account_flags["root SSH"] | ({"root"} if "root" in by_account else set())
+extra_root = account_flags["extra UID 0"]
+if extra_root:
+    finding("Urgent", "Additional UID 0 identities", 25, names(extra_root),
+            "Verify each root-equivalent account with authorized administrators; investigate unknown identities (Sections 2 and 4).")
+if root_ssh:
+    finding("High", "Successful root SSH", 0 if extra_root else 20, names(root_ssh),
+            "Validate root access against approved administrator activity (Sections 1–4).")
+suspended = account_flags["SSH in window, suspended now"] | account_flags["suspended with processes"]
+if suspended:
+    finding("High", "Activity associated with suspended accounts", 15, names(suspended),
+            "Compare suspension timing and current process ownership; investigate unexpected activity (Section 2).")
+if account_flags["failures and success"]:
+    finding("Review", "Failed and successful SSH records", 10, names(account_flags["failures and success"]),
+            "Correlate times, methods and IPs; unrelated failures and normal success can coexist (Sections 1–3).")
+if account_flags["10+ failures"]:
+    finding("Review", "Repeated SSH failures", 0 if account_flags["failures and success"] else 5,
+            names(account_flags["10+ failures"]), "Review brute-force controls and any related accepted events (Sections 1–3).")
+cron = account_flags["review cron"] | account_flags["review system cron"]
+if cron:
+    finding("High", "Cron persistence candidates", 15, names(cron),
+            "Review private cron definitions; preserve evidence before changes (Section 6).")
+if hidden:
+    finding("High", "Hidden home script or executable candidates", 15, names(hidden),
+            "Review metadata and approved deployments; investigate unexpected files safely offline (Section 6).")
+if account_flags["missing local user"]:
+    finding("Review", "Identity without local account record", 5, names(account_flags["missing local user"]),
+            "Reconcile deleted, remote or stale identities against authorized account inventory (Section 2).")
+
+points = min(100, sum(f[2] for f in findings))
+ssh_usable = checks.get("ssh_journal") == "0" and ssh_nonempty
+account_usable = seen_header and account_rows > 0
+if not ssh_usable and not account_usable:
+    coverage = "Insufficient"
+elif gaps or not ssh_usable or not account_usable:
+    coverage = "Partial"
+else:
+    coverage = "Complete for scored inputs"
+urgent = points >= 60 or any(f[0] == "Urgent" for f in findings)
+assessment = ("Urgent review" if urgent else "Review required" if findings else
+              "Inconclusive" if coverage != "Complete for scored inputs" else
+              "No scored indicators observed within checked scope")
+score = "{} / 100 (observed indicators only)".format(points)
+if coverage == "Insufficient" and not findings:
+    score = "Unavailable (insufficient evidence; not a zero-risk score)"
+
+print("## 9. Final assessment and recommended actions\n")
+print("**Review-priority risk score:** {}  ".format(score))
+print("**Assessment:** {}  ".format(assessment))
+print("**Evidence coverage:** {}\n".format(coverage))
+print("This configurable, rule-based 0–100 score prioritizes investigation, not the probability of compromise. No score establishes that access was unauthorized or that a server is secure. Missing evidence can hide indicators. Scores and thresholds are policy choices, not a learned human-use baseline.\n")
+print("**SSH thresholds:** at least {} distinct accepted IPs on one account in any rolling 60 minutes; at least 2 distinct accepted IPs for the same account and logged key in any rolling 60 minutes; more than {} accepted records per account in any rolling 24 hours. Windows are inclusive and use parsed timestamps with offsets. SSH records are from the selected journal, not combined with rotated logs.\n".format(hourly_limit, daily_limit))
+print("### Priority findings\n")
+print("| Priority | Indicator | Score points | Observed evidence | Recommended action |")
+print("|---|---|---:|---|---|")
+if not findings:
+    print("| - | No scored indicator observed | 0 | Available evidence only | Verify coverage and authorized access before drawing conclusions. |")
+else:
+    order = {"Urgent": 0, "High": 1, "Review": 2}
+    for priority, label, contribution, evidence, action in sorted(findings, key=lambda f: (order[f[0]], -f[2], f[1])):
+        print("| {} | {} | {} | {} | {} |".format(priority, label, contribution, evidence, action))
+print("\nEach triggered rule contributes once for the report, not per account. Related SSH diversity, privileged-access and failure signals share category caps; zero-point rows show overlapping evidence. The sum is capped at 100. A score of 60 or more, or an urgent rule, triggers Urgent review; any other triggered rule triggers Review required. With no triggered rule, incomplete coverage is Inconclusive. Rotated logs, cPanel session counts, package differences, process/network details and non-scored evidence still require manual review in Sections 1–8.\n")
+print("### Evidence gaps and follow-up\n")
+if gaps:
+    for gap in sorted(set(gaps)):
+        print("- " + gap)
+else:
+    print("- No collection/parsing gap was detected for the scored inputs; actual retention and forensic completeness remain unverified.")
+print("- Compare accepted events, IPs and fingerprints with approved human and automation access; preserve relevant evidence before containment.")
+if urgent:
+    print("- Prioritize urgent findings now with the incident-response owner. If access is confirmed unauthorized, follow the organization's containment and credential-rotation process.")
+elif findings:
+    print("- Investigate the listed anomalies and adjust thresholds only after validating normal account activity.")
+else:
+    print("- A zero or unavailable score is not a clearance decision; complete manual checks and resolve coverage gaps.")
+print("<!-- ASSESSMENT COMPLETE -->")
+PYTHON_ASSESSMENT
+)" "$E" "$STATUS" "$START_EPOCH" "$END_EPOCH" "$SSH_HOURLY_IP_THRESHOLD" "$SSH_DAILY_THRESHOLD"
+
+render_final_assessment() {
+  printf '\n'
+  if [[ $(rc_for final_assessment) == 0 ]] && grep -qx '<!-- ASSESSMENT COMPLETE -->' "$E/final_assessment.txt"; then
+    cat "$E/final_assessment.txt"
+  else
+    printf '## 9. Final assessment and recommended actions\n\n**Review-priority risk score:** Unavailable\n\n**Assessment:** Inconclusive; final assessment collection or rendering incomplete. Inspect final_assessment.err and checks.tsv. Do not treat an incomplete score as a clean result.\n'
+  fi
+}
+
 # Render only the structured account rows; keep the raw evidence unchanged.
 render_account_review() {
   local render_rc=0
@@ -565,6 +917,7 @@ S="$OUT/summary.md"
   awk -F '\t' 'NR>1 {printf "| %s | %s | %s |\n",$1,$2,$3}' "$STATUS"
   printf '\n## 8. Manual review still required\n\n'
   printf -- '- Verify all observed key fingerprints, IPs and administrator sessions against an approved inventory.\n- Check conditional SSH Match rules and actual running listeners.\n- Review private evidence for user and system cron entries, timers, enabled services, connection and process anomalies, audit changes, cPanel request/session history and recent files across account homes.\n- Evaluate package verification differences and installed versions against trusted vendor advisories.\n- Compare activity with approved access records and investigate unusual scripts offline.\n- Missing or failed log collection is a gap; do not conclude compromise is ruled out.\n'
+  render_final_assessment
 } > "$S"
 
 # Hash collected outputs so future comparisons can detect accidental changes.
