@@ -161,8 +161,8 @@ class DateRangeTests(unittest.TestCase):
             for start, end, expected in [(stamp, stamp, True), (stamp-10, stamp-1, False),
                                          (stamp+1, stamp+10, False)]:
                 result = subprocess.run(
-                    ["bash", "-c", "PYTHON=$1; START_EPOCH=$2; END_EPOCH=$3\n" + command,
-                     "fixture", sys.executable, str(start), str(end)],
+                    ["bash", "-c", "PYTHON=$1; START_EPOCH=$2; END_EPOCH=$3; OUT=$4; OUTPUT_DIR=$5\n" + command,
+                     "fixture", sys.executable, str(start), str(end), str(root / "unused-report"), str(root)],
                     text=True, capture_output=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)

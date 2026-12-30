@@ -84,12 +84,22 @@ To allow more time for individual checks on a busy server:
 bash cpanel-security-audit.sh --since "7 days ago" --timeout 300
 ```
 
+To save reports somewhere other than `/root`, first create a trusted, root-owned directory (or select an existing one):
+
+```bash
+mkdir -m 700 -- /var/log/cpanel-audits
+bash cpanel-security-audit.sh --since "14 days ago" --output-dir "/var/log/cpanel-audits"
+```
+
+This creates a new private timestamped subdirectory within the selected parent; it does not overwrite existing reports or change the parent directory permissions. Use a non-public location.
+
 ### Command-line options
 
 | Option | Description | Default |
 | --- | --- | --- |
 | `--since <date>` | Start of the requested analysis window, using a GNU date expression interpreted in the server's local timezone | `7 days ago` |
 | `--until <date>` | End of the analysis window. A date-only YYYY-MM-DD includes the entire end date (today is capped at collection time); a timestamp includes the specified second. | `now` |
+| `--output-dir <path>` | Existing absolute, root-controlled report parent directory; no symlinks or unsafe path components. | `/root` |
 | `--timeout <seconds>` | Timeout for each wrapped collection check (10–1800 seconds) | `120` |
 | `-h`, `--help` | Show usage information and exit | — |
 
@@ -97,7 +107,7 @@ A date such as `"2026-01-15 00:00:00"` can also be supplied. Without `--until`, 
 
 ## Audit output
 
-Each run creates a separate private directory under `/root`. The directory name contains a UTC timestamp and a random suffix.
+Each run creates a separate private directory (mode 0700) under `/root` by default, or under the parent supplied with `--output-dir`. The parent must already exist, use an absolute path, and be root-controlled. Symlinks, parent traversal, .ssh paths, and non-root-controlled or non-sticky group/world-writable components are rejected. No existing parent permissions are changed. The report directory name contains a UTC timestamp and a random suffix; files are created with a restrictive umask.
 
 ```text
 /root/cpanel-security-audit-<UTC-timestamp>.<random>/
@@ -119,7 +129,7 @@ Each run creates a separate private directory under `/root`. The directory name 
 Use the exact output directory printed by the script:
 
 ```bash
-cd /root/cpanel-security-audit-REPLACE-WITH-ACTUAL-DIRECTORY
+cd "/REPLACE-WITH-ACTUAL-REPORT-DIRECTORY"
 less summary.md
 column -t -s $'\t' checks.tsv
 sha256sum -c SHA256SUMS
@@ -177,7 +187,7 @@ The collector is designed for defensive security investigations and should only 
 
 - It creates a private report directory and does not deliberately change authentication settings, accounts, firewall rules, audit rules, packages or services.
 - It does not execute discovered suspicious files, perform automatic remediation or upload evidence.
-- Files inside users' `.ssh` directories are excluded. Existing audit records may still contain authorized-key path references.
+- Files inside users' `.ssh` directories and generated report directories under the default and selected output parents are excluded from home metadata collection. Existing audit records may still contain authorized-key path references.
 - The checks may consume CPU and disk resources, update access timestamps or generate new audit entries.
 - Preserve evidence before deleting suspicious files or changing a potentially compromised server, in accordance with your organization's incident-response procedures.
 
@@ -204,7 +214,8 @@ The script has passed Bash syntax validation and simulated multi-account tests. 
 └── tests/
     ├── test_account_summary.py
     ├── test_final_assessment.py
-    └── test_date_range.py
+    ├── test_date_range.py
+    └── test_output_dir.py
 ```
 
 - [Audit script](cpanel-security-audit.sh) — Automated collection and summary generation.

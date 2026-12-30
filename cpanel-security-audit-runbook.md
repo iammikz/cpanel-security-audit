@@ -47,7 +47,14 @@ If a check times out, record that gap and, if IT approves the additional workloa
 bash cpanel-security-audit.sh --since "7 days ago" --timeout 300
 ```
 
-The script prints the actual report path on completion. Each run creates a separate directory under `/root`, accessible to root only by default.
+The script prints the actual report path on completion. Each run creates a separate private directory under `/root` by default. To use another location, choose an existing root-controlled absolute directory, or have the authorized administrator create one:
+
+```bash
+mkdir -m 700 -- /var/log/cpanel-audits
+bash cpanel-security-audit.sh --since "7 days ago" --output-dir "/var/log/cpanel-audits"
+```
+
+The collector creates a unique private report subdirectory inside that parent, not directly in the parent. It rejects symlinks, .ssh paths, traversal and unsafe directory ownership/permissions; it does not create or modify the parent itself. Do not make the report directory web-accessible.
 
 | File / directory | Purpose |
 |---|---|
@@ -59,7 +66,7 @@ The script prints the actual report path on completion. Each run creates a separ
 Use the exact directory printed by the script (replace the placeholder below):
 
 ```bash
-cd /root/cpanel-security-audit-REPLACE-WITH-ACTUAL-DIRECTORY
+cd "/REPLACE-WITH-ACTUAL-REPORT-DIRECTORY"
 less summary.md
 column -t -s $'\t' checks.tsv
 sha256sum -c SHA256SUMS

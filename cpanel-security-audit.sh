@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Read-only diagnostic collector for AlmaLinux/RHEL 8 + cPanel/WHM.
-# Writes output only in a new private /root directory; no uploads.
+# Writes output only in a new private report directory; no uploads.
 # All-account audit v3. No incident-specific filters.
 set -uo pipefail
 export LC_ALL=C
@@ -8,25 +8,28 @@ umask 077
 
 SINCE='7 days ago'
 UNTIL='now'
+OUTPUT_DIR='/root'
 LIMIT=120
 SSH_HOURLY_IP_THRESHOLD=10
 SSH_DAILY_THRESHOLD=30
 
 usage() {
   cat <<'HELP'
-Usage: bash cpanel-security-audit.sh [--since "7 days ago"] [--until "now"] [--timeout 120]
+Usage: bash cpanel-security-audit.sh [--since "7 days ago"] [--until "now"] [--output-dir "/root"] [--timeout 120]
        [--ssh-hourly-ip-threshold 10] [--ssh-daily-threshold 30]
 Run as an authorized root administrator on the affected server.
 --since     Start (GNU date expression, server timezone; default 7 days ago).
 --until     End (GNU date expression, server timezone; default now).
             YYYY-MM-DD includes the entire local end date, capped at now
             for today. Explicit timestamps include the specified second.
+--output-dir  Existing trusted absolute parent directory (default /root).
+              A unique private report subdirectory is created for each run.
 --timeout   Maximum seconds per check (10–1800).
 --ssh-hourly-ip-threshold  Distinct accepted SSH IPs for one account within 60 minutes
                           triggering urgent review (default 10; 2–1000).
 --ssh-daily-threshold      Accepted SSH records per account in 24 hours above which
                           volume is flagged (default 30; 1–100000).
-Output: /root/cpanel-security-audit-<UTC timestamp>.<random>/
+Output: <output-dir>/cpanel-security-audit-<UTC timestamp>.<random>/
   summary.md     Review and redact before sharing for follow-up analysis.
   evidence/      Private command outputs; do NOT upload unreviewed.
   checks.tsv     Check exit statuses (including errors and missing tools).
@@ -41,6 +44,7 @@ while (($#)); do
     -h|--help) usage; exit 0 ;;
     --since) (($# >= 2)) || { usage >&2; exit 2; }; SINCE=$2; shift 2 ;;
     --until) (($# >= 2)) || { usage >&2; exit 2; }; UNTIL=$2; shift 2 ;;
+    --output-dir) (($# >= 2)) || { usage >&2; exit 2; }; OUTPUT_DIR=$2; shift 2 ;;
     --timeout) (($# >= 2)) || { usage >&2; exit 2; }; LIMIT=$2; shift 2 ;;
     --ssh-hourly-ip-threshold) (($# >= 2)) || { usage >&2; exit 2; }; SSH_HOURLY_IP_THRESHOLD=$2; shift 2 ;;
     --ssh-daily-threshold) (($# >= 2)) || { usage >&2; exit 2; }; SSH_DAILY_THRESHOLD=$2; shift 2 ;;
@@ -84,11 +88,48 @@ command -v timeout >/dev/null || { echo 'GNU timeout required.' >&2; exit 1; }
 PYTHON=$(command -v python3 || printf /usr/libexec/platform-python)
 [[ -x "$PYTHON" ]] || { echo "Python 3 required for account analysis" >&2; exit 1; }
 
-OUT=$(mktemp -d "/root/cpanel-security-audit-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || exit 1
+# Do not follow symlinks or traverse a directory controlled by a non-root
+# account when opening report files as root. Sticky root-owned directories
+# (e.g. /tmp) still protect the new root-owned report from other users.
+resolve_output_parent() {
+  "$PYTHON" -I - "$1" <<'PYTHON_OUTPUT_PARENT'
+import os
+import stat
+import sys
+from pathlib import Path
+
+raw = sys.argv[1]
+if not raw.startswith("/") or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+    sys.exit("Invalid output directory: provide an existing absolute path.")
+parts = raw.split("/")
+if ".." in parts or ".ssh" in parts:
+    sys.exit("Invalid output directory: parent traversal and .ssh are not allowed.")
+parent = Path("/" + raw.lstrip("/"))
+# Check each component before moving deeper; lstat never follows its final
+# symlink. The script itself requires effective UID 0 before invoking this.
+for component in list(reversed(parent.parents)) + [parent]:
+    try:
+        metadata = os.lstat(str(component))
+    except OSError as exc:
+        sys.exit("Output directory unavailable: {}".format(exc))
+    if not stat.S_ISDIR(metadata.st_mode):
+        sys.exit("Output path must contain only real directories (no symlinks): {}".format(component))
+    if metadata.st_uid not in (0, os.geteuid()):
+        sys.exit("Output path must be root-controlled: {}".format(component))
+    if metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX:
+        sys.exit("Output path is writable by other users without sticky protection: {}".format(component))
+sys.stdout.buffer.write(os.fsencode(str(parent)) + b"\n")
+PYTHON_OUTPUT_PARENT
+}
+OUTPUT_DIR=$(resolve_output_parent "$OUTPUT_DIR") || exit 2
+OUT=$(mktemp -d -- "${OUTPUT_DIR%/}/cpanel-security-audit-$(date -u +%Y%m%dT%H%M%SZ).XXXXXX") || exit 1
+# Refuse to write sensitive data on filesystems that do not honor private modes.
+[[ $(stat -c '%u:%a' -- "$OUT") == "$EUID:700" ]] ||
+  { echo 'Cannot enforce private permissions on the report directory; stopping.' >&2; exit 1; }
 E="$OUT/evidence"
 mkdir -m 700 "$E" || exit 1
 STATUS="$OUT/checks.tsv"
-printf 'check\texit_code\tnote\n' > "$STATUS"
+printf 'check\texit_code\tnote\n' > "$STATUS" || exit 1
 
 capture() {
   local label=$1 rc note; shift
@@ -185,6 +226,7 @@ capture recent_system_files find /etc/systemd/system /etc/cron.d /var/spool/cron
 capture recent_home_indicators "$PYTHON" -I -c 'import os,sys,re,stat
 from pathlib import Path
 start,end=map(int,sys.argv[1:3])
+report,parent=sys.argv[3:5]
 seen=set()
 for line in Path('"'"'/etc/passwd'"'"').read_text(errors='"'"'replace'"'"').splitlines():
     f=line.split('"'"':'"'"')
@@ -205,7 +247,8 @@ for line in Path('"'"'/etc/passwd'"'"').read_text(errors='"'"'replace'"'"').spli
         keep=[]
         if len(Path(root).parts)-len(Path(home).parts)<4:
             for d in dirs:
-                if d=='"'"'.ssh'"'"' or (root=='"'"'/root'"'"' and d.startswith('"'"'cpanel-security-audit-'"'"')): continue
+                if d=='"'"'.ssh'"'"' or os.path.join(root,d)==report: continue
+                if root in ('"'"'/root'"'"',parent) and re.fullmatch(r'"'"'cpanel-security-audit-\d{8}T\d{6}Z\.[A-Za-z0-9]{6}'"'"',d): continue
                 try:
                     s=os.lstat(os.path.join(root,d))
                     if stat.S_ISDIR(s.st_mode) and s.st_dev==device: keep.append(d)
@@ -222,7 +265,7 @@ for line in Path('"'"'/etc/passwd'"'"').read_text(errors='"'"'replace'"'"').spli
             review=(name.startswith('"'"'.'"'"') and (s.st_mode & 0o111 or re.search(r'"'"'\.(sh|bash|php\d*|phtml|py|pl)$'"'"',name,re.I)))
             print(u,'"'"'REVIEW'"'"' if review else '"'"'recent'"'"',int(s.st_mtime),int(s.st_ctime),s.st_uid,oct(s.st_mode & 0o7777),ascii(path))
     emit('"'"'END '"'"'+str(n))
-' "$START_EPOCH" "$END_EPOCH"
+' "$START_EPOCH" "$END_EPOCH" "$OUT" "$OUTPUT_DIR"
 # Package/configuration checks (no package scripts, upgrades, or network access).
 capture core_package_versions rpm -q openssh-server cronie sudo audit glibc kernel
 capture recent_packages rpm -qa --last
@@ -924,7 +967,7 @@ S="$OUT/summary.md"
   cat "$E/cpanel_window.txt"
   printf '```\n\n'
   printf '\n## 6. Server-wide persistence review\n\n'
-  printf 'Review the private files user_crontabs.txt, system_crontabs.txt, recent_home_indicators.txt, cpanel_account_inventory.txt and enabled_services.txt. The bounded home scan checks metadata for selected script/configuration names under eligible local home paths (depth 5); it does not inspect content or .ssh. File metadata is limited to the selected window (latest mtime for system files; latest mtime/ctime for home files). Files removed or changed later cannot be reconstructed. Cron definitions describe collection time. Match counts and cron activity do not establish maliciousness.\n'
+  printf 'Review the private files user_crontabs.txt, system_crontabs.txt, recent_home_indicators.txt, cpanel_account_inventory.txt and enabled_services.txt. The bounded home scan checks metadata for selected script/configuration names under eligible local home paths (depth 5); it does not inspect content or .ssh, and skips generated report directories under the default and selected output parents. File metadata is limited to the selected window (latest mtime for system files; latest mtime/ctime for home files). Files removed or changed later cannot be reconstructed. Cron definitions describe collection time. Match counts and cron activity do not establish maliciousness.\n'
   printf '\n| Evidence check | Output lines (including headings) | Exit |\n|---|---:|---|\n'
   for x in user_crontabs system_crontabs recent_home_indicators cpanel_account_inventory audit_account_changes; do
     printf '| %s | %s | %s |\n' "$x" "$(wc -l < "$E/$x.txt" | tr -d ' ')" "$(rc_for "$x")"
